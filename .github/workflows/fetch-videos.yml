@@ -1,0 +1,119 @@
+name: Fetch Liked Videos
+
+on:
+  # Run on a schedule (every day at 6 AM UTC)
+  schedule:
+    - cron: '0 6 * * *'
+  
+  # Allow manual triggering
+  workflow_dispatch:
+    inputs:
+      force_update:
+        description: 'Force update even if no new videos'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  fetch-videos:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+        
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: npm ci
+        
+    - name: Create .env file
+      run: |
+        echo "GOOGLE_CLIENT_ID=${{ secrets.GOOGLE_CLIENT_ID }}" >> .env
+        echo "GOOGLE_CLIENT_SECRET=${{ secrets.GOOGLE_CLIENT_SECRET }}" >> .env
+        echo "OAUTH_REDIRECT_URI=${{ secrets.OAUTH_REDIRECT_URI }}" >> .env
+        echo "PORT=8080" >> .env
+        echo "PLAYLIST_ID=${{ secrets.PLAYLIST_ID || 'LL' }}" >> .env
+        echo "PLAYLIST_NAME=${{ secrets.PLAYLIST_NAME || 'liked-videos' }}" >> .env
+        echo "CSV_PREFIX=${{ secrets.PLAYLIST_NAME || 'liked-videos' }}" >> .env
+        
+    - name: Download existing CSV files
+      run: |
+        # Download existing CSV files from previous runs
+        mkdir -p csv-backup
+        if [ -f "liked-videos.csv" ]; then
+          cp liked-videos.csv csv-backup/
+        fi
+        
+    - name: Run video fetcher with OAuth
+      run: |
+        # Create a headless OAuth script
+        node -e "
+        const { google } = require('googleapis');
+        const fs = require('fs');
+        
+        const oauth2Client = new google.auth.OAuth2(
+          process.env.GOOGLE_CLIENT_ID,
+          process.env.GOOGLE_CLIENT_SECRET,
+          process.env.OAUTH_REDIRECT_URI
+        );
+        
+        // Check if we have stored tokens
+        if (fs.existsSync('tokens.json')) {
+          const tokens = JSON.parse(fs.readFileSync('tokens.json', 'utf8'));
+          oauth2Client.setCredentials(tokens);
+          
+          // Test if tokens are still valid
+          const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+          
+          youtube.playlistItems.list({
+            part: 'snippet',
+            maxResults: 1,
+            playlistId: 'LL'
+          }).then(() => {
+            console.log('Tokens are valid, proceeding with fetch...');
+            require('./fetch-videos.js');
+          }).catch((error) => {
+            console.log('Tokens expired, need to refresh or re-authenticate');
+            console.log('Please run the OAuth flow manually and save tokens.json');
+            process.exit(1);
+          });
+        } else {
+          console.log('No tokens found. Please run OAuth flow manually first.');
+          console.log('1. Run: node index.js');
+          console.log('2. Complete OAuth in browser');
+          console.log('3. Save tokens.json file');
+          process.exit(1);
+        }
+        "
+        
+    - name: Upload CSV artifacts
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: liked-videos-csv-${{ github.run_number }}
+        path: |
+          *.csv
+          csv-backup/
+        retention-days: 30
+        
+    - name: Commit updated CSV files
+      if: success()
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        
+        # Check if there are any CSV files to commit
+        if [ -n "$(find . -name "*.csv" -newer .git/COMMIT_EDITMSG 2>/dev/null)" ]; then
+          git add *.csv
+          git commit -m "Update liked videos CSV - $(date)" || echo "No changes to commit"
+          git push || echo "Push failed - may need manual intervention"
+        else
+          echo "No new CSV files to commit"
+        fi
